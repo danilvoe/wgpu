@@ -95,6 +95,7 @@ fn choose_config(
     egl: &EglInstance,
     display: khronos_egl::Display,
     srgb_kind: SrgbFrameBufferKind,
+    android_egl_on_wayland: bool,
 ) -> Result<(khronos_egl::Config, bool), crate::InstanceError> {
     //TODO: EGL_SLOW_CONFIG
     let tiers = [
@@ -144,13 +145,18 @@ fn choose_config(
                     // but also on Angle.
                     log::info!("EGL says it can present to the window but not natively",);
                 }
-                // Android emulator can't natively present either.
-                let tier_threshold =
-                    if cfg!(target_os = "android") || cfg!(windows) || cfg!(target_env = "ohos") {
-                        1
-                    } else {
-                        2
-                    };
+                // Android emulator can't natively present either. Neither can Aurora OS's
+                // libhybris EGL: it is Android EGL 1.4 exposed to a Wayland client, and none of
+                // its window configs set `EGL_NATIVE_RENDERABLE`.
+                let tier_threshold = if android_egl_on_wayland
+                    || cfg!(target_os = "android")
+                    || cfg!(windows)
+                    || cfg!(target_env = "ohos")
+                {
+                    1
+                } else {
+                    2
+                };
                 return Ok((config, tier_max >= tier_threshold));
             }
             Ok(None) => {
@@ -403,6 +409,7 @@ impl Inner {
         egl: Arc<EglInstance>,
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
+        android_egl_on_wayland: bool,
     ) -> Result<Self, crate::InstanceError> {
         let version = initialize_display(&egl, display)
             .map_err(instance_err("failed to initialize EGL display connection"))?;
@@ -449,7 +456,8 @@ impl Inner {
             }
         }
 
-        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind)?;
+        let (config, supports_native_window) =
+            choose_config(&egl, display, srgb_kind, android_egl_on_wayland)?;
 
         let supports_opengl = if version >= (1, 4) {
             let client_apis = egl
@@ -766,7 +774,55 @@ impl crate::Instance for Instance {
         #[cfg(Emscripten)]
         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
 
+        // Aurora OS (and other libhybris systems) expose Android EGL to a Wayland client: no
+        // `EGL_EXT_platform_wayland`, but `EGL_KHR_platform_android`, and the Wayland platform is
+        // selected through `EGL_PLATFORM=wayland` in the default display. The configs are Android
+        // ones without `EGL_NATIVE_RENDERABLE`, so presenting there must accept the same tier as
+        // on Android.
+        let android_egl_on_wayland = matches!(
+            desc.display.map(|d| d.as_raw()),
+            Some(Rdh::Wayland(_))
+        ) && client_ext_str.contains("EGL_KHR_platform_android")
+            && !client_ext_str.contains("EGL_EXT_platform_wayland");
+
         let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
+            (Some(Rdh::Wayland(wayland_display_handle)), _) if android_egl_on_wayland => {
+                // Hybris opens its own Wayland connection for `eglGetDisplay(DEFAULT)`, which
+                // makes its `wl_buffer`s belong to another connection than the surface and trips
+                // libwayland when it binds them. `eglGetPlatformDisplay` is exported (EGL 1.5
+                // core) even though the version string is 1.4, and it binds the display we
+                // already have; fall back only when it refuses.
+                type GetPlatformDisplay = unsafe extern "system" fn(
+                    khronos_egl::Enum,
+                    *mut core::ffi::c_void,
+                    *const isize,
+                ) -> khronos_egl::Display;
+
+                let display = egl
+                    .get_proc_address("eglGetPlatformDisplay")
+                    .and_then(|address| {
+                        let function: GetPlatformDisplay = unsafe { core::mem::transmute(address) };
+                        let display = unsafe {
+                            function(
+                                EGL_PLATFORM_WAYLAND_KHR,
+                                wayland_display_handle.display.as_ptr(),
+                                core::ptr::null(),
+                            )
+                        };
+                        (!display.as_ptr().is_null()).then_some(display)
+                    })
+                    .or_else(|| {
+                        log::warn!(
+                            "the Android EGL has no usable eglGetPlatformDisplay, using its \
+                             default Wayland display"
+                        );
+                        unsafe { egl.get_display(khronos_egl::DEFAULT_DISPLAY) }
+                    })
+                    .ok_or_else(|| {
+                        crate::InstanceError::new("Failed to get the Android EGL display".into())
+                    })?;
+                (display, WindowKind::Wayland)
+            }
             (Some(Rdh::Wayland(wayland_display_handle)), Some(egl))
                 if client_ext_str.contains("EGL_EXT_platform_wayland") =>
             {
@@ -908,6 +964,7 @@ impl crate::Instance for Instance {
             egl,
             display,
             desc.backend_options.gl.gles_minor_version,
+            android_egl_on_wayland,
         )?;
 
         Ok(Instance {
