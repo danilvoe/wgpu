@@ -926,22 +926,13 @@ impl crate::Device for super::Device {
 
             unsafe { gl.bind_texture(target, Some(raw)) };
             //Note: this has to be done before defining the storage!
-            match desc.format.sample_type(None, Some(self.shared.features)) {
-                Some(
-                    wgt::TextureSampleType::Float { filterable: false }
-                    | wgt::TextureSampleType::Uint
-                    | wgt::TextureSampleType::Sint,
-                ) => {
-                    // reset default filtering mode
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
-                    };
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
-                    };
-                }
-                _ => {}
-            }
+            // Never leave GL's default NEAREST_MIPMAP_LINEAR/LINEAR filtering on a
+            // WebGPU texture: there is no sampler object bound for a texture read with
+            // `textureLoad`, and on Mali GLES a single-level immutable texture with the
+            // default mipmapping filter is incomplete, so `textureLoad` reads opaque
+            // black. NEAREST is valid for every format and any real sampler overrides it.
+            unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32) };
+            unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32) };
 
             if conv::is_layered_target(target) {
                 unsafe {
