@@ -403,6 +403,22 @@ fn instance_err<E: core::error::Error + Send + Sync + 'static>(
     move |e| crate::InstanceError::with_source(message.into(), e)
 }
 
+/// Whether this is an Android-derived EGL exposing a Wayland surface (Aurora 5.1's libhybris
+/// reports `EGL_KHR_platform_android`; 5.2's Mali EGL also advertises platform-wayland and no
+/// desktop platform extensions). Its window configs have no `EGL_NATIVE_RENDERABLE`, so
+/// presentation must accept tier 1, and the display must be opened from our `wl_display`.
+fn embedded_egl_on_wayland(wayland: bool, client_extensions: &str) -> bool {
+    if !wayland {
+        return false;
+    }
+    let has = |name: &str| client_extensions.split_whitespace().any(|ext| ext == name);
+    let fast_platform_wayland = has("EGL_EXT_platform_wayland") || has("EGL_KHR_platform_wayland");
+    let desktop_platform = has("EGL_MESA_platform_surfaceless")
+        || has("EGL_EXT_platform_x11")
+        || has("EGL_EXT_platform_xcb");
+    has("EGL_KHR_platform_android") || (fast_platform_wayland && !desktop_platform)
+}
+
 impl Inner {
     fn create(
         flags: wgt::InstanceFlags,
@@ -446,7 +462,8 @@ impl Inner {
             egl.get_configs(display, &mut configurations)
                 .map_err(instance_err("failed to get configs"))?;
             for &config in configurations.iter() {
-                log::trace!("\tCONFORMANT=0x{:X?}, RENDERABLE=0x{:X?}, NATIVE_RENDERABLE=0x{:X?}, SURFACE_TYPE=0x{:X?}, ALPHA_SIZE={:?}",
+                log::trace!(
+                    "\tCONFORMANT=0x{:X?}, RENDERABLE=0x{:X?}, NATIVE_RENDERABLE=0x{:X?}, SURFACE_TYPE=0x{:X?}, ALPHA_SIZE={:?}",
                     egl.get_config_attrib(display, config, khronos_egl::CONFORMANT),
                     egl.get_config_attrib(display, config, khronos_egl::RENDERABLE_TYPE),
                     egl.get_config_attrib(display, config, khronos_egl::NATIVE_RENDERABLE),
@@ -688,6 +705,7 @@ enum WindowKind {
 #[derive(Clone, Debug)]
 struct WindowSystemInterface {
     kind: WindowKind,
+    android_egl_on_wayland: bool,
 }
 
 #[derive(Debug)]
@@ -774,42 +792,43 @@ impl crate::Instance for Instance {
         #[cfg(Emscripten)]
         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
 
-        // Aurora OS (and other libhybris systems) expose Android EGL to a Wayland client: no
-        // `EGL_EXT_platform_wayland`, but `EGL_KHR_platform_android`, and the Wayland platform is
-        // selected through `EGL_PLATFORM=wayland` in the default display. The configs are Android
+        // Aurora OS exposes Android-derived EGL to a Wayland client: the configs are Android
         // ones without `EGL_NATIVE_RENDERABLE`, so presenting there must accept the same tier as
-        // on Android.
-        let android_egl_on_wayland = matches!(
-            desc.display.map(|d| d.as_raw()),
-            Some(Rdh::Wayland(_))
-        ) && client_ext_str.contains("EGL_KHR_platform_android")
-            && !client_ext_str.contains("EGL_EXT_platform_wayland");
+        // on Android. On 5.1 libhybris this is identified by `EGL_KHR_platform_android` and no
+        // `EGL_EXT_platform_wayland`; on 5.2 devices the Mali EGL advertises platform-wayland
+        // too, so also recognise the embedded stack by its missing desktop platform extensions.
+        let wayland_display = matches!(desc.display.map(|d| d.as_raw()), Some(Rdh::Wayland(_)));
+        let android_egl_on_wayland = embedded_egl_on_wayland(wayland_display, &client_ext_str);
 
         let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
             (Some(Rdh::Wayland(wayland_display_handle)), _) if android_egl_on_wayland => {
-                // Hybris opens its own Wayland connection for `eglGetDisplay(DEFAULT)`, which
-                // makes its `wl_buffer`s belong to another connection than the surface and trips
-                // libwayland when it binds them. `eglGetPlatformDisplay` is exported (EGL 1.5
-                // core) even though the version string is 1.4, and it binds the display we
+                // The embedded EGL opens its own Wayland connection for `eglGetDisplay(DEFAULT)`,
+                // which makes its `wl_buffer`s belong to another connection than the surface and
+                // trips libwayland when it binds them. `eglGetPlatformDisplay` (or its
+                // `EGL_EXT_platform_base` spelling on EGL 1.4, as on 5.2) binds the display we
                 // already have; fall back only when it refuses.
                 type GetPlatformDisplay = unsafe extern "system" fn(
                     khronos_egl::Enum,
                     *mut core::ffi::c_void,
                     *const isize,
-                ) -> khronos_egl::Display;
+                )
+                    -> khronos_egl::Display;
 
-                let display = egl
-                    .get_proc_address("eglGetPlatformDisplay")
-                    .and_then(|address| {
-                        let function: GetPlatformDisplay = unsafe { core::mem::transmute(address) };
-                        let display = unsafe {
-                            function(
-                                EGL_PLATFORM_WAYLAND_KHR,
-                                wayland_display_handle.display.as_ptr(),
-                                core::ptr::null(),
-                            )
-                        };
-                        (!display.as_ptr().is_null()).then_some(display)
+                let display = ["eglGetPlatformDisplay", "eglGetPlatformDisplayEXT"]
+                    .into_iter()
+                    .find_map(|name| {
+                        egl.get_proc_address(name).and_then(|address| {
+                            let function: GetPlatformDisplay =
+                                unsafe { core::mem::transmute(address) };
+                            let display = unsafe {
+                                function(
+                                    EGL_PLATFORM_WAYLAND_KHR,
+                                    wayland_display_handle.display.as_ptr(),
+                                    ptr::null(),
+                                )
+                            };
+                            (!display.as_ptr().is_null()).then_some(display)
+                        })
                     })
                     .or_else(|| {
                         log::warn!(
@@ -968,7 +987,10 @@ impl crate::Instance for Instance {
         )?;
 
         Ok(Instance {
-            wsi: WindowSystemInterface { kind: wsi_kind },
+            wsi: WindowSystemInterface {
+                kind: wsi_kind,
+                android_egl_on_wayland,
+            },
             flags: desc.flags,
             options: desc.backend_options.gl.clone(),
             inner: Mutex::new(inner),
@@ -1369,6 +1391,7 @@ impl crate::Surface for Surface {
                         target_env = "ohos"
                     )) || cfg!(windows)
                         || self.wsi.kind == WindowKind::AngleX11
+                        || (self.wsi.kind == WindowKind::Wayland && self.wsi.android_egl_on_wayland)
                     {
                         khronos_egl::BACK_BUFFER
                     } else {
@@ -1524,4 +1547,24 @@ impl crate::Surface for Surface {
         })
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::embedded_egl_on_wayland;
+
+    #[test]
+    fn recognises_embedded_egl_on_wayland() {
+        // Aurora 5.1 libhybris.
+        let hybris = "EGL_EXT_client_extensions EGL_KHR_platform_android EGL_ANDROID_GLES_layers";
+        assert!(embedded_egl_on_wayland(true, hybris));
+        // Aurora 5.2 Mali EGL.
+        let mali = "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_client_get_all_proc_addresses EGL_KHR_platform_gbm EGL_KHR_platform_wayland EGL_EXT_platform_wayland";
+        assert!(embedded_egl_on_wayland(true, mali));
+        // A desktop Wayland EGL has a desktop platform and keeps the native-renderable tier.
+        let mesa = "EGL_EXT_platform_wayland EGL_MESA_platform_surfaceless EGL_EXT_platform_x11";
+        assert!(!embedded_egl_on_wayland(true, mesa));
+        // The same EGL on X11 is not the Wayland case.
+        assert!(!embedded_egl_on_wayland(false, hybris));
+    }
 }
