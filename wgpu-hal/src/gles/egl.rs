@@ -804,17 +804,19 @@ impl crate::Instance for Instance {
             (Some(Rdh::Wayland(wayland_display_handle)), _) if android_egl_on_wayland => {
                 // The embedded EGL opens its own Wayland connection for `eglGetDisplay(DEFAULT)`,
                 // which makes its `wl_buffer`s belong to another connection than the surface and
-                // trips libwayland when it binds them. `eglGetPlatformDisplay` (or its
-                // `EGL_EXT_platform_base` spelling on EGL 1.4, as on 5.2) binds the display we
-                // already have; fall back only when it refuses.
+                // trips libwayland when it binds them. `eglGetPlatformDisplayEXT` (EGL 1.4 with
+                // `EGL_EXT_platform_base`, as on 5.2) or `eglGetPlatformDisplay` (core symbol
+                // exported by 5.1 libhybris despite its 1.4 version) binds the display we already
+                // have; fall back only when it refuses. Return a raw pointer, not the `Display`
+                // newtype: the latter is not FFI-safe and broke the aarch64 return ABI.
                 type GetPlatformDisplay = unsafe extern "system" fn(
                     khronos_egl::Enum,
-                    *mut core::ffi::c_void,
-                    *const isize,
+                    *mut ffi::c_void,
+                    *const khronos_egl::Attrib,
                 )
-                    -> khronos_egl::Display;
+                    -> *mut ffi::c_void;
 
-                let display = ["eglGetPlatformDisplay", "eglGetPlatformDisplayEXT"]
+                let display = ["eglGetPlatformDisplayEXT", "eglGetPlatformDisplay"]
                     .into_iter()
                     .find_map(|name| {
                         egl.get_proc_address(name).and_then(|address| {
@@ -827,7 +829,8 @@ impl crate::Instance for Instance {
                                     ptr::null(),
                                 )
                             };
-                            (!display.as_ptr().is_null()).then_some(display)
+                            (!display.is_null())
+                                .then(|| unsafe { khronos_egl::Display::from_ptr(display) })
                         })
                     })
                     .or_else(|| {
