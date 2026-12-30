@@ -419,6 +419,26 @@ fn embedded_egl_on_wayland(wayland: bool, client_extensions: &str) -> bool {
     has("EGL_KHR_platform_android") || (fast_platform_wayland && !desktop_platform)
 }
 
+/// Surface attributes without the `EGL_RENDER_BUFFER` pair. Some embedded Aurora EGL stacks
+/// reject `EGL_BACK_BUFFER` on `eglCreateWindowSurface` with `EGL_BAD_ATTRIBUTE`; their default
+/// window render buffer already works.
+fn surface_attributes_without_render_buffer(attributes: &[i32]) -> Vec<i32> {
+    let mut fallback = Vec::with_capacity(attributes.len());
+    let mut index = 0;
+    while index < attributes.len() {
+        if attributes[index] == khronos_egl::RENDER_BUFFER && index + 1 < attributes.len() {
+            index += 2;
+        } else {
+            fallback.push(attributes[index]);
+            index += 1;
+        }
+    }
+    if fallback.last() != Some(&(khronos_egl::ATTRIB_NONE as i32)) {
+        fallback.push(khronos_egl::ATTRIB_NONE as i32);
+    }
+    fallback
+}
+
 impl Inner {
     fn create(
         flags: wgt::InstanceFlags,
@@ -1422,31 +1442,49 @@ impl crate::Surface for Surface {
                 #[cfg(Emscripten)]
                 let egl1_5: Option<&Arc<EglInstance>> = Some(&self.egl.instance);
 
-                // Careful, we can still be in 1.4 version even if `upcast` succeeds
-                let raw_result = match egl1_5 {
-                    Some(egl) if self.wsi.kind != WindowKind::Unknown => {
-                        let attributes_usize = attributes
-                            .into_iter()
-                            .map(|v| v as usize)
-                            .collect::<Vec<_>>();
-                        unsafe {
-                            egl.create_platform_window_surface(
+                // Careful, we can still be in 1.4 version even if `upcast` succeeds.
+                let create_surface = |surface_attributes: &[i32]| -> Result<khronos_egl::Surface, khronos_egl::Error> {
+                    match egl1_5 {
+                        Some(egl) if self.wsi.kind != WindowKind::Unknown => {
+                            let attributes_usize = surface_attributes
+                                .iter()
+                                .map(|v| *v as usize)
+                                .collect::<Vec<_>>();
+                            unsafe {
+                                egl.create_platform_window_surface(
+                                    self.egl.display,
+                                    self.config,
+                                    native_window_ptr,
+                                    &attributes_usize,
+                                )
+                            }
+                        }
+                        _ => unsafe {
+                            self.egl.instance.create_window_surface(
                                 self.egl.display,
                                 self.config,
                                 native_window_ptr,
-                                &attributes_usize,
+                                Some(surface_attributes),
                             )
-                        }
+                        },
                     }
-                    _ => unsafe {
-                        self.egl.instance.create_window_surface(
-                            self.egl.display,
-                            self.config,
-                            native_window_ptr,
-                            Some(&attributes),
-                        )
-                    },
                 };
+                let mut raw_result = create_surface(&attributes);
+                if matches!(raw_result, Err(khronos_egl::Error::BadAttribute)) {
+                    let fallback = surface_attributes_without_render_buffer(&attributes);
+                    if fallback != attributes {
+                        log::warn!(
+                            "create_window_surface rejected EGL_RENDER_BUFFER; retrying without it"
+                        );
+                        raw_result = create_surface(&fallback);
+                    }
+                    if matches!(raw_result, Err(khronos_egl::Error::BadAttribute))
+                        && fallback.len() > 1
+                    {
+                        log::warn!("create_window_surface rejected attributes; retrying with defaults");
+                        raw_result = create_surface(&[khronos_egl::ATTRIB_NONE as i32]);
+                    }
+                }
 
                 match raw_result {
                     Ok(raw) => (raw, wl_window),
@@ -1554,7 +1592,33 @@ impl crate::Surface for Surface {
 
 #[cfg(test)]
 mod tests {
-    use super::embedded_egl_on_wayland;
+    use super::{
+        EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, embedded_egl_on_wayland,
+        surface_attributes_without_render_buffer,
+    };
+
+    #[test]
+    fn drops_only_the_render_buffer_pair_from_surface_attributes() {
+        let attributes = [
+            khronos_egl::RENDER_BUFFER,
+            khronos_egl::BACK_BUFFER,
+            EGL_GL_COLORSPACE_KHR as i32,
+            EGL_GL_COLORSPACE_SRGB_KHR as i32,
+            khronos_egl::ATTRIB_NONE as i32,
+        ];
+        assert_eq!(
+            surface_attributes_without_render_buffer(&attributes),
+            [
+                EGL_GL_COLORSPACE_KHR as i32,
+                EGL_GL_COLORSPACE_SRGB_KHR as i32,
+                khronos_egl::ATTRIB_NONE as i32,
+            ]
+        );
+        assert_eq!(
+            surface_attributes_without_render_buffer(&[khronos_egl::ATTRIB_NONE as i32]),
+            [khronos_egl::ATTRIB_NONE as i32]
+        );
+    }
 
     #[test]
     fn recognises_embedded_egl_on_wayland() {
